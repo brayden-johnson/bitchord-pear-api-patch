@@ -1,0 +1,152 @@
+name: Sync upstream release and build
+
+# Every few hours: if BitChord Desktop Revived published a release this repository has not built
+# yet, check out that exact tag, overlay the Pear API patch and publish the Windows packages here
+# under the same tag. A failure means upstream changed something the patch touches.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (empty = latest release)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even if this tag is already released here"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Bntagaaa/BitChord-Desktop-Revived
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Already built $tag"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Will build $tag"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Check out patch
+        uses: actions/checkout@v4
+        with:
+          path: patch
+
+      - name: Check out upstream ${{ needs.check.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.tag }}
+          path: upstream
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up WiX Toolset 3
+        shell: pwsh
+        run: |
+          $url = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
+          Invoke-WebRequest -Uri $url -OutFile wix.zip
+          Expand-Archive wix.zip -DestinationPath "$env:RUNNER_TEMP\wix"
+          "$env:RUNNER_TEMP\wix" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Apply Pear API patch
+        shell: pwsh
+        run: ./patch/apply-patch.ps1 -Source upstream -UpdateRepository "$env:GITHUB_REPOSITORY"
+
+      # Your own Last.fm API account (https://www.last.fm/api/account/create). Optional:
+      # without these the build still works, scrobbling just stays unavailable.
+      - name: Write local.properties
+        shell: bash
+        working-directory: upstream
+        env:
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+        run: |
+          printf 'LASTFM_API_KEY=%s\n' "$LASTFM_API_KEY" > local.properties
+          printf 'LASTFM_SECRET=%s\n' "$LASTFM_SECRET" >> local.properties
+
+      - name: Build Windows packages
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $v = $env:TAG.TrimStart('v')
+          .\gradlew.bat :desktopApp:packageMsi :desktopApp:createDistributable "-Pbitchord.version=$v"
+
+      - name: Collect artifacts
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $v = $env:TAG.TrimStart('v')
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $msi = Get-ChildItem "desktopApp/build/compose/binaries/main/msi/*.msi" | Select-Object -First 1
+          if (-not $msi) { throw "No MSI package found" }
+          Copy-Item $msi.FullName "dist/BitChord-$v-windows-x64.msi"
+          ./desktopApp/packaging/windows/create-setup.ps1 -Msi "dist/BitChord-$v-windows-x64.msi" -Output "dist/BitChord-$v-windows-x64-setup.exe"
+
+          $appRoot = (Resolve-Path "desktopApp/build/compose/binaries/main/app").Path
+          $portableRoot = Join-Path $appRoot "BitChord"
+          if (-not (Test-Path -LiteralPath (Join-Path $portableRoot "BitChord.exe"))) { throw "Portable launcher is missing" }
+          New-Item -ItemType File -Force (Join-Path $portableRoot ".bitchord-portable") | Out-Null
+          $zipPath = Join-Path (Resolve-Path "dist").Path "BitChord-$v-windows-x64-portable.zip"
+          Push-Location $appRoot
+          try {
+            & 7z a -tzip -mx=5 $zipPath "BitChord"
+            if ($LASTEXITCODE -ne 0) { throw "Portable ZIP creation failed" }
+          } finally { Pop-Location }
+
+          # Same SHA256SUMS manifest upstream ships; the in-app updater verifies against it.
+          Get-ChildItem dist -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii -NoNewline:$false dist/SHA256SUMS
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Publish release
+        shell: pwsh
+        working-directory: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "Upstream [$env:TAG](https://github.com/$env:UPSTREAM/releases/tag/$env:TAG) with the Pear-compatible API (port 26538) added."
+          gh release delete $env:TAG -R $env:GITHUB_REPOSITORY --yes 2>$null
+          gh release create $env:TAG (Get-ChildItem dist -File).FullName -R $env:GITHUB_REPOSITORY --title "BitChord $env:TAG + Pear API" --notes $notes
